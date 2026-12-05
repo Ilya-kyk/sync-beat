@@ -18,6 +18,8 @@ class SyncClient(private val listener: Listener) {
         fun onStart(localTargetNs: Long, bpm: Int, meter: String, sound: String, volume: Int)
         fun onStop()
         fun onError(text: String)
+        fun onLibrary(library: JSONObject)
+        fun onSelectedSong(songId: Long, transpose: Int)
     }
     private val client = OkHttpClient.Builder()
         .pingInterval(5, TimeUnit.SECONDS)
@@ -25,29 +27,61 @@ class SyncClient(private val listener: Listener) {
     private var socket: WebSocket? = null
     private var myId = ""
     private var room = ""
+    @Volatile private var endpoint = ""
+    @Volatile private var shouldReconnect = false
+    @Volatile private var reconnectAttempt = 0
+    @Volatile private var lastNickname = "Музыкант"
+    @Volatile private var lastRoomAction = ""
+    @Volatile private var lastWasLeader = false
+    private var reconnectRunnable: Runnable? = null
     @Volatile private var offsetNs = 0L // server monotonic = client monotonic + offset
     private data class Sample(val offset: Long, val rtt: Long)
     private val samples = mutableListOf<Sample>()
     private var syncRunnable: Runnable? = null
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    private fun onUi(action: () -> Unit) { handler.post(action) }
 
     fun connect(url: String) {
         disconnect()
-        listener.onStatus("Подключение…")
-        val req = Request.Builder().url(url).build()
+        endpoint = url.trim()
+        shouldReconnect = true
+        reconnectAttempt = 0
+        openSocket()
+    }
+
+    private fun openSocket() {
+        val url = endpoint
+        onUi { listener.onStatus(if (reconnectAttempt == 0) "Подключение…" else "Повторное подключение…") }
+        val req = try {
+            require(url.startsWith("ws://") || url.startsWith("wss://")) { "Адрес должен начинаться с ws:// или wss://" }
+            Request.Builder().url(url).build()
+        } catch (e: Exception) {
+            onUi { listener.onStatus("Ошибка адреса сервера") }
+            onUi { listener.onError(e.message ?: "Проверь адрес сервера") }
+            return
+        }
         socket = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                listener.onStatus("Соединение установлено")
+                reconnectAttempt = 0
+                onUi { listener.onStatus("Соединение установлено") }
                 startClockSync()
+                if (lastRoomAction.isNotBlank() && room.isNotBlank()) {
+                    send(JSONObject().put("type", "reconnect").put("room", room)
+                        .put("nickname", lastNickname).put("wasLeader", lastWasLeader))
+                }
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
-                try { handle(JSONObject(text)) } catch (e: Exception) { listener.onError("Ошибка сообщения: ${e.message}") }
+                try { handle(JSONObject(text)) } catch (e: Exception) { onUi { listener.onError("Ошибка сообщения: ${e.message}") } }
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                listener.onStatus("Нет соединения: ${t.message}")
+                syncRunnable?.let { handler.removeCallbacks(it) }
+                syncRunnable = null
+                onUi { listener.onStatus("Нет соединения: ${t.message}") }
+                scheduleReconnect()
             }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                listener.onStatus("Соединение закрыто")
+                onUi { listener.onStatus("Соединение закрыто") }
+                scheduleReconnect()
             }
         })
     }
@@ -67,7 +101,7 @@ class SyncClient(private val listener: Listener) {
 
     private fun handle(m: JSONObject) {
         when (m.optString("type")) {
-            "welcome" -> { myId = m.optString("id"); listener.onConnected(myId) }
+            "welcome" -> { myId = m.optString("id"); onUi { listener.onConnected(myId) } }
             "clock" -> {
                 val t0 = m.optString("t0").toLongOrNull() ?: return
                 val t1 = m.optString("t1").toLongOrNull() ?: return
@@ -87,18 +121,20 @@ class SyncClient(private val listener: Listener) {
                         medianRtt < 60_000_000L -> "Нестабильно"
                         else -> "Плохо"
                     }
-                    listener.onClock(offsetNs, medianRtt / 1_000_000.0, quality)
+                    onUi { listener.onClock(offsetNs, medianRtt / 1_000_000.0, quality) }
                 }
             }
             "room" -> {
                 room = m.optString("room")
-                listener.onRoom(room, m.optString("leaderId"), peersFrom(m.optJSONArray("members"), m.optString("leaderId")))
+                onUi { listener.onRoom(room, m.optString("leaderId"), peersFrom(m.optJSONArray("members"), m.optString("leaderId"))) }
                 val state = m.optJSONObject("state")
                 if (state != null) applyState(state)
             }
-            "members" -> listener.onRoom(room, m.optString("leaderId"), peersFrom(m.optJSONArray("members"), m.optString("leaderId")))
+            "members" -> onUi { listener.onRoom(room, m.optString("leaderId"), peersFrom(m.optJSONArray("members"), m.optString("leaderId"))) }
             "state" -> m.optJSONObject("state")?.let { applyState(it) }
-            "error" -> listener.onError(m.optString("message"))
+            "library" -> m.optJSONObject("data")?.let { library -> onUi { listener.onLibrary(library) } }
+            "selectedSong" -> onUi { listener.onSelectedSong(m.optLong("songId"), m.optInt("transpose")) }
+            "error" -> onUi { listener.onError(m.optString("message")) }
         }
     }
 
@@ -116,23 +152,49 @@ class SyncClient(private val listener: Listener) {
         val meter = s.optString("meter", "4/4")
         val sound = s.optString("sound", "classic")
         val volume = s.optInt("volume", 75)
-        listener.onSettings(bpm, meter, sound, volume)
+        onUi { listener.onSettings(bpm, meter, sound, volume) }
         if (s.optBoolean("playing")) {
-            val serverTarget = s.optString("startAt").toLongOrNull() ?: return
+            var serverTarget = s.optString("startAt").toLongOrNull() ?: return
+            val periodNs = 60_000_000_000L / bpm.coerceIn(40, 300)
+            val serverNow = nowNs() + offsetNs
+            if (serverTarget <= serverNow) {
+                val missed = serverNow - serverTarget
+                serverTarget += ((missed / periodNs) + 1L) * periodNs
+            }
             val localTarget = serverTarget - offsetNs
-            listener.onStart(localTarget, bpm, meter, sound, volume)
-        } else listener.onStop()
+            onUi { listener.onStart(localTarget, bpm, meter, sound, volume) }
+        } else onUi { listener.onStop() }
+    }
+
+    private fun scheduleReconnect() {
+        if (!shouldReconnect || endpoint.isBlank()) return
+        reconnectRunnable?.let { handler.removeCallbacks(it) }
+        reconnectAttempt = (reconnectAttempt + 1).coerceAtMost(8)
+        val delayMs = minOf(15_000L, 700L * (1L shl (reconnectAttempt - 1)))
+        reconnectRunnable = Runnable { if (shouldReconnect) openSocket() }
+        handler.postDelayed(reconnectRunnable!!, delayMs)
     }
 
     fun create(code: String, nickname: String) {
         room = code.uppercase()
+        lastNickname = nickname
+        lastRoomAction = "create"
+        lastWasLeader = true
         send(JSONObject().put("type", "create").put("room", room).put("nickname", nickname))
     }
     fun join(code: String, nickname: String) {
         room = code.uppercase()
+        lastNickname = nickname
+        lastRoomAction = "join"
+        lastWasLeader = false
         send(JSONObject().put("type", "join").put("room", room).put("nickname", nickname))
     }
-    fun leave() { send(JSONObject().put("type", "leave")); room = "" }
+    fun leave() {
+        send(JSONObject().put("type", "leave"))
+        room = ""
+        lastRoomAction = ""
+        lastWasLeader = false
+    }
     fun settings(bpm: Int, meter: String, sound: String, volume: Int) {
         send(JSONObject().put("type", "settings").put("data", JSONObject()
             .put("bpm", bpm).put("meter", meter).put("sound", sound).put("volume", volume)))
@@ -142,12 +204,29 @@ class SyncClient(private val listener: Listener) {
             .put("bpm", bpm).put("meter", meter).put("sound", sound).put("volume", volume)))
     }
     fun stop() { send(JSONObject().put("type", "stop")) }
+    fun sendLibrary(library: JSONObject) {
+        send(JSONObject().put("type", "library").put("data", library))
+    }
+    fun selectSong(songId: Long, transpose: Int) {
+        send(JSONObject().put("type", "selectSong").put("data", JSONObject()
+            .put("songId", songId).put("transpose", transpose)))
+    }
     fun transfer(id: String) { send(JSONObject().put("type", "transfer").put("data", JSONObject().put("targetId", id))) }
-    private fun send(m: JSONObject) { socket?.send(m.toString()) }
+    private fun send(m: JSONObject) {
+        val current = socket
+        if (current == null || !current.send(m.toString())) {
+            onUi { listener.onError("Нет активного соединения с сервером. Сначала подключись и дождись статуса «Соединение установлено».") }
+        }
+    }
     fun disconnect() {
+        shouldReconnect = false
+        reconnectRunnable?.let { handler.removeCallbacks(it) }
+        reconnectRunnable = null
         syncRunnable?.let { handler.removeCallbacks(it) }
         syncRunnable = null
         socket?.close(1000, "disconnect")
         socket = null
+        room = ""
+        lastRoomAction = ""
     }
 }

@@ -1,475 +1,745 @@
 package com.syncbeat.app
 
 import android.os.Bundle
+import android.content.Intent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
-private val Black = Color(0xFF090E13)
-private val Card = Color(0xFF151D25)
-private val CardLight = Color(0xFF25313B)
-private val Green = Color(0xFF20D6B0)
-private val GreenDark = Color(0xFF0DB98C)
-private val Gray = Color(0xFFADB8C3)
+private val Bg = Color(0xFF080D12)
+private val Panel = Color(0xFF121B23)
+private val Panel2 = Color(0xFF1A2630)
+private val Accent = Color(0xFF18D6B2)
+private val AccentDark = Color(0xFF0A9E84)
+private val Muted = Color(0xFF9BAAB5)
+private val White = Color(0xFFF4F7F8)
+private val Danger = Color(0xFFFF6B78)
 
-private data class Song(
-    val id: Int,
-    val name: String,
-    val bpm: Int,
-    val meter: String,
-    val key: String,
-    val lyrics: String
-)
+private enum class AppTab(val title: String, val glyph: String) {
+    METRONOME("Метроном", "♫"), SONGS("Песни", "♪"), PLAYLISTS("Плейлисты", "☷"),
+    ROOM("Комната", "⌁"), SETTINGS("Настройки", "⚙")
+}
 
 class MainActivity : ComponentActivity() {
     private lateinit var audio: AudioEngine
-    private var syncClient: SyncClient? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Bg.toArgb()
+        window.navigationBarColor = Bg.toArgb()
+        WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightStatusBars = false
+        WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightNavigationBars = false
         audio = AudioEngine()
-        setContent {
-            SyncBeatRoot(audio) { syncClient = it }
-        }
+        setContent { SyncBeatScreen(audio) }
     }
 
     override fun onDestroy() {
-        syncClient?.disconnect()
         if (::audio.isInitialized) audio.release()
         super.onDestroy()
     }
 }
 
 @Composable
-private fun SyncBeatRoot(audio: AudioEngine, onClient: (SyncClient) -> Unit) {
-    var page by remember { mutableIntStateOf(0) }
+private fun SyncBeatScreen(audio: AudioEngine) {
+    val context = LocalContext.current
+    val store = remember { SongStore(context) }
+    val scope = rememberCoroutineScope()
+
+    var tab by remember { mutableStateOf(AppTab.METRONOME) }
+    var client by remember { mutableStateOf<SyncClient?>(null) }
+    var myId by remember { mutableStateOf("") }
+    var leaderId by remember { mutableStateOf("") }
+    var room by remember { mutableStateOf("") }
+    var peers by remember { mutableStateOf(emptyList<Peer>()) }
+    var status by remember { mutableStateOf("Не подключено") }
+    var offsetNs by remember { mutableLongStateOf(0L) }
+    var rttMs by remember { mutableDoubleStateOf(0.0) }
+    var syncQuality by remember { mutableStateOf("Нет измерений") }
+    var error by remember { mutableStateOf("") }
+
+    var serverRunning by remember { mutableStateOf(SyncServerService.runningServer != null) }
+    var serverIp by remember { mutableStateOf(SyncServerService.ipAddress) }
+    var serverStatus by remember { mutableStateOf(if (SyncServerService.runningServer != null) "Сервер работает на этом телефоне" else "Сервер выключен") }
+    var url by remember { mutableStateOf("") }
+    var nickname by remember { mutableStateOf("Музыкант") }
+    var roomCode by remember { mutableStateOf("BAND01") }
+
     var bpm by remember { mutableIntStateOf(92) }
     var meter by remember { mutableStateOf("4/4") }
-    var key by remember { mutableStateOf("G") }
+    var sound by remember { mutableStateOf("classic") }
+    var volume by remember { mutableFloatStateOf(.8f) }
     var playing by remember { mutableStateOf(false) }
-    var lyricsExpanded by remember { mutableStateOf(true) }
-    var nickname by remember { mutableStateOf("Ilya") }
-    var server by remember { mutableStateOf("ws://192.168.1.10:8080") }
-    var roomCode by remember { mutableStateOf("SB-48291") }
-    var status by remember { mutableStateOf("Не подключено") }
-    var room by remember { mutableStateOf("") }
-    var myId by remember { mutableStateOf("") }
-    var peers by remember { mutableStateOf(emptyList<Peer>()) }
-    var error by remember { mutableStateOf("") }
-    var sync by remember { mutableStateOf<SyncClient?>(null) }
-    var quality by remember { mutableStateOf("—") }
-    var rtt by remember { mutableStateOf(0.0) }
-    var selectedId by remember { mutableIntStateOf(1) }
-    var editingId by remember { mutableIntStateOf(1) }
-    var nextId by remember { mutableIntStateOf(4) }
+    var activeBeat by remember { mutableIntStateOf(0) }
 
-    val songs = remember {
-        mutableStateListOf(
-            Song(1, "Твоя любовь", 92, "4/4", "G",
-                "G                 D\nТвоя любовь меня нашла\nEm                C\nИ жизнь мою переменила\n\nПрипев:\nG                 D\nСлава Тебе, Господь"),
-            Song(2, "Бог благ", 110, "4/4", "D", "D                 A\nБог благ во все времена"),
-            Song(3, "Ты достоин", 75, "4/4", "Em", "Em                C\nТы достоин всей хвалы")
-        )
+    var songs by remember { mutableStateOf(store.allSongs()) }
+    var playlists by remember { mutableStateOf(store.allPlaylists()) }
+    var selectedSong by remember { mutableStateOf<Song?>(null) }
+    var selectedPlaylist by remember { mutableStateOf<SongPlaylist?>(null) }
+    var playlistSongs by remember { mutableStateOf(emptyList<Song>()) }
+    var transpose by remember { mutableIntStateOf(0) }
+    var search by remember { mutableStateOf("") }
+    var editorOpen by remember { mutableStateOf(false) }
+    var title by remember { mutableStateOf("") }
+    var artist by remember { mutableStateOf("") }
+    var songKey by remember { mutableStateOf("C") }
+    var songBpm by remember { mutableStateOf("92") }
+    var songMeter by remember { mutableStateOf("4/4") }
+    var content by remember { mutableStateOf("") }
+    var playlistName by remember { mutableStateOf("") }
+    var holyUrl by remember { mutableStateOf("") }
+    var holyBusy by remember { mutableStateOf(false) }
+    var holyMessage by remember { mutableStateOf("") }
+
+    val isLeader = myId.isNotBlank() && leaderId == myId
+    LaunchedEffect(playing, bpm, meter) {
+        if (playing) {
+            val count = meter.substringBefore('/').toIntOrNull()?.coerceIn(1, 12) ?: 4
+            var beat = 0
+            while (playing) {
+                activeBeat = beat
+                beat = (beat + 1) % count
+                delay((60_000L / bpm.coerceIn(40, 300)).coerceAtLeast(1L))
+            }
+        } else activeBeat = 0
     }
-    val current = songs.firstOrNull { it.id == selectedId } ?: songs.first()
-    val isHost = peers.any { it.id == myId && it.leader }
+    val inRoom = room.isNotBlank()
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            val active = SyncServerService.runningServer != null
+            if (active != serverRunning) serverRunning = active
+            if (active) {
+                val ip = SyncServerService.ipAddress
+                serverStatus = if (ip.isBlank()) "Сервер запущен, IP не найден" else "Сервер работает на этом телефоне"
+                if (ip.isNotBlank() && ip != serverIp) {
+                    serverIp = ip
+                    if (url.isBlank()) url = "ws://$ip:8080"
+                }
+            } else {
+                serverRunning = false
+                if (SyncServerService.lastError.isNotBlank()) error = SyncServerService.lastError
+                serverStatus = "Сервер выключен"
+                serverIp = ""
+            }
+            delay(500L)
+        }
+    }
+
+    fun refreshLibrary() {
+        val selectedId = selectedSong?.id
+        val playlistId = selectedPlaylist?.id
+        songs = store.allSongs()
+        playlists = store.allPlaylists()
+        selectedSong = selectedId?.let { id -> songs.firstOrNull { it.id == id } }
+        selectedPlaylist = playlistId?.let { id -> playlists.firstOrNull { it.id == id } }
+        playlistSongs = selectedPlaylist?.let { store.songsInPlaylist(it.id) } ?: emptyList()
+    }
+    fun publishLibrary() {
+        if (isLeader && inRoom) client?.sendLibrary(store.exportLibrary())
+    }
+    fun chooseSong(song: Song, publish: Boolean = true) {
+        selectedSong = song
+        transpose = 0
+        bpm = song.bpm
+        meter = song.meter
+        audio.update(bpm, meter.substringBefore('/').toIntOrNull() ?: 4, (volume * 100).toInt(), sound)
+        if (publish && isLeader) client?.selectSong(song.id, 0)
+        tab = AppTab.METRONOME
+    }
+    fun updateTempo() {
+        audio.update(bpm, meter.substringBefore('/').toIntOrNull() ?: 4, (volume * 100).toInt(), sound)
+        if (isLeader && inRoom) client?.settings(bpm, meter, sound, (volume * 100).toInt())
+    }
+    fun openEditor(song: Song? = null) {
+        title = song?.title ?: ""
+        artist = song?.artist ?: ""
+        songKey = song?.key ?: "C"
+        songBpm = song?.bpm?.toString() ?: bpm.toString()
+        songMeter = song?.meter ?: meter
+        content = song?.content ?: ""
+        selectedSong = song
+        editorOpen = true
+    }
+
+    val listener = remember {
+        object : SyncClient.Listener {
+            override fun onStatus(text: String) { status = text }
+            override fun onConnected(id: String) { myId = id }
+            override fun onRoom(code: String, leader: String, members: List<Peer>) {
+                room = code
+                leaderId = leader
+                peers = members
+                if (leader == myId) client?.sendLibrary(store.exportLibrary())
+            }
+            override fun onClock(offset: Long, rtt: Double, quality: String) {
+                offsetNs = offset; rttMs = rtt; syncQuality = quality
+            }
+            override fun onSettings(b: Int, m: String, s: String, v: Int) {
+                bpm = b; meter = m; sound = s; volume = v / 100f
+                audio.update(b, m.substringBefore('/').toIntOrNull() ?: 4, v, s)
+            }
+            override fun onStart(target: Long, b: Int, m: String, s: String, v: Int) {
+                bpm = b; meter = m; sound = s; volume = v / 100f
+                audio.update(b, m.substringBefore('/').toIntOrNull() ?: 4, v, s)
+                audio.startAt(target); playing = true
+            }
+            override fun onStop() { audio.stop(); playing = false }
+            override fun onError(text: String) { error = text }
+            override fun onLibrary(library: org.json.JSONObject) {
+                if (leaderId != myId) {
+                    store.importLibrary(library)
+                    refreshLibrary()
+                }
+            }
+            override fun onSelectedSong(songId: Long, semitones: Int) {
+                transpose = semitones
+                val song = songs.firstOrNull { it.id == songId }
+                if (songId == 0L) selectedSong = null
+                else if (song != null) {
+                    selectedSong = song
+                    bpm = song.bpm
+                    meter = song.meter
+                    audio.update(bpm, meter.substringBefore('/').toIntOrNull() ?: 4, (volume * 100).toInt(), sound)
+                }
+            }
+        }
+    }
 
     MaterialTheme(colorScheme = darkColorScheme(
-        primary = Green,
-        background = Black,
-        surface = Card,
-        onBackground = Color.White,
-        onSurface = Color.White,
-        onPrimary = Color.Black
+        primary = Accent, onPrimary = Color(0xFF06110F), background = Bg, surface = Panel,
+        onBackground = White, onSurface = White, secondary = Accent, outline = Color(0xFF45535E),
+        surfaceVariant = Panel2, onSurfaceVariant = Muted
     )) {
-        Column(Modifier.fillMaxSize().background(Black)) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 13.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("▥", color = Green, fontSize = 35.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text("SYNC BEAT", fontSize = 23.sp, fontWeight = FontWeight.ExtraBold)
-                    Text("Синхронный метроном для команды", fontSize = 11.sp, color = Gray)
-                }
-                if (isHost) Text("♛ HOST", color = Green, fontSize = 12.sp)
-            }
-            Divider(color = Color(0xFF35424D))
-            Box(Modifier.weight(1f)) {
-                when (page) {
-                    0 -> MetronomeTab(
-                        bpm, { bpm = it.coerceIn(40, 220); audio.update(bpm, meter.substringBefore("/").toIntOrNull() ?: 4, 75, "classic"); sync?.settings(bpm, meter, "classic", 75) },
-                        meter, { meter = it; audio.update(bpm, meter.substringBefore("/").toIntOrNull() ?: 4, 75, "classic"); sync?.settings(bpm, meter, "classic", 75) },
-                        key, { key = it }, current, songs,
-                        { id ->
-                            selectedId = id
-                            val song = songs.firstOrNull { it.id == id }
-                            if (song != null) { bpm = song.bpm; meter = song.meter; key = song.key }
-                        },
-                        playing,
-                        {
-                            if (playing) {
-                                sync?.stop()
-                                audio.stop()
-                                playing = false
+        Column(
+            Modifier.fillMaxSize().background(Bg).windowInsetsPadding(WindowInsets.safeDrawing)
+        ) {
+            HeaderBar(status = status, room = room, isLeader = isLeader)
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                when (tab) {
+                    AppTab.METRONOME -> MetronomePage(
+                        bpm, { bpm = it; updateTempo() }, meter, { meter = it; updateTempo() },
+                        sound, volume, playing, selectedSong, transpose, activeBeat, (!inRoom || isLeader),
+                        onStart = {
+                            error = ""
+                            if (inRoom && !isLeader) error = "Запускать общий метроном может только лидер"
+                            else if (inRoom) {
+                                updateTempo()
+                                client?.start(bpm, meter, sound, (volume * 100).toInt())
                             } else {
-                                audio.update(bpm, meter.substringBefore("/").toIntOrNull() ?: 4, 75, "classic")
-                                if (room.isNotBlank()) sync?.start(bpm, meter, "classic", 75)
-                                else audio.startAt(System.nanoTime() + 500_000_000L)
+                                audio.update(bpm, meter.substringBefore('/').toIntOrNull() ?: 4, (volume * 100).toInt(), sound)
+                                audio.startAt(System.nanoTime() + 1_000_000_000L)
                                 playing = true
                             }
                         },
-                        lyricsExpanded, { lyricsExpanded = !lyricsExpanded }
+                        onStop = {
+                            if (inRoom && !isLeader) error = "Остановить общий метроном может только лидер"
+                            else {
+                                if (inRoom) client?.stop()
+                                audio.stop(); playing = false
+                            }
+                        },
+                        onPrevious = {
+                            val i = songs.indexOfFirst { it.id == selectedSong?.id }
+                            if (songs.isNotEmpty()) chooseSong(songs[(i - 1).coerceAtLeast(0)])
+                        },
+                        onNext = {
+                            val i = songs.indexOfFirst { it.id == selectedSong?.id }
+                            if (songs.isNotEmpty()) chooseSong(songs[(i + 1).coerceAtMost(songs.lastIndex)])
+                        },
+                        onTranspose = { transpose = (transpose + it).coerceIn(-11, 11); if (isLeader) selectedSong?.let { s -> client?.selectSong(s.id, transpose) } },
+                        onVolume = { volume = it; updateTempo() },
+                        error = error
                     )
-                    1 -> SongsTab(
-                        songs = songs,
-                        selectedId = selectedId,
-                        editingId = editingId,
-                        onSelect = { selectedId = it; editingId = it },
-                        onCreate = {
-                            val newSong = Song(nextId, "Новая песня", 100, "4/4", "C", "")
-                            nextId += 1
-                            songs.add(newSong)
-                            selectedId = newSong.id
-                            editingId = newSong.id
+                    AppTab.SONGS -> SongsPage(
+                        songs, search, { search = it }, selectedSong, transpose, isLeader,
+                        onSelect = { chooseSong(it) },
+                        onEdit = { openEditor(it) },
+                        onNew = { openEditor(null) },
+                        onTranspose = { transpose = (transpose + it).coerceIn(-11, 11); if (isLeader) selectedSong?.let { s -> client?.selectSong(s.id, transpose) } },
+                        onResetTranspose = { transpose = 0; if (isLeader) selectedSong?.let { s -> client?.selectSong(s.id, 0) } },
+                        editorOpen = editorOpen, onCloseEditor = { editorOpen = false },
+                        title = title, onTitle = { title = it }, artist = artist, onArtist = { artist = it },
+                        key = songKey, onKey = { songKey = it }, songBpm = songBpm, onSongBpm = { songBpm = it.filter(Char::isDigit) },
+                        songMeter = songMeter, onSongMeter = { songMeter = it }, content = content, onContent = { content = it },
+                        onSave = {
+                            if (title.isBlank()) error = "Укажи название песни"
+                            else {
+                                val id = store.saveSong(Song(selectedSong?.id ?: 0L, title.trim(), artist.trim(), songKey.trim().ifBlank { "C" },
+                                    songBpm.toIntOrNull()?.coerceIn(40, 300) ?: 120, songMeter, content))
+                                refreshLibrary()
+                                selectedSong = songs.firstOrNull { it.id == id }
+                                editorOpen = false
+                                publishLibrary()
+                            }
                         },
-                        onSave = { id, name, text, songBpm, songMeter, songKey ->
-                            val index = songs.indexOfFirst { it.id == id }
-                            if (index >= 0) songs[index] = Song(id, name, songBpm, songMeter, songKey, text)
-                            if (selectedId == id) { bpm = songBpm; meter = songMeter; key = songKey }
+                        onDelete = {
+                            selectedSong?.let { store.deleteSong(it.id) }
+                            selectedSong = null; editorOpen = false
+                            refreshLibrary(); publishLibrary()
+                            if (isLeader) client?.selectSong(0L, 0)
                         },
-                        onDelete = { id ->
-                            if (songs.size > 1) {
-                                songs.removeAll { it.id == id }
-                                selectedId = songs.first().id
-                                editingId = selectedId
+                        holyUrl = holyUrl, onHolyUrl = { holyUrl = it; holyMessage = "" },
+                        holyBusy = holyBusy, holyMessage = holyMessage,
+                        onHolyImport = {
+                            if (holyUrl.isBlank()) holyMessage = "Вставь ссылку на страницу песни"
+                            else {
+                                holyBusy = true; holyMessage = "Загружаю страницу…"
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) { runCatching { HolyChordsImporter.import(holyUrl) } }
+                                    result.onSuccess { imported ->
+                                        val id = store.saveSong(Song(0L, imported.title, imported.artist, imported.key, imported.bpm, imported.meter, imported.content))
+                                        refreshLibrary()
+                                        selectedSong = songs.firstOrNull { it.id == id }
+                                        holyMessage = "Импортировано: ${imported.title}"
+                                        holyUrl = ""
+                                        publishLibrary()
+                                        if (isLeader) client?.selectSong(id, 0)
+                                        editorOpen = false
+                                    }.onFailure { holyMessage = it.message ?: "Не удалось импортировать песню" }
+                                    holyBusy = false
+                                }
                             }
                         }
                     )
-                    else -> SettingsTab(
-                        nickname, { nickname = it },
-                        server, { server = it },
-                        roomCode, { roomCode = it.uppercase() },
-                        status, room, peers, isHost, quality, rtt, error,
-                        onConnect = {
-                            val listener = object : SyncClient.Listener {
-                                override fun onStatus(text: String) { status = text }
-                                override fun onConnected(id: String) { myId = id }
-                                override fun onRoom(code: String, leaderId: String, members: List<Peer>) { room = code; peers = members }
-                                override fun onClock(offsetNs: Long, rttMs: Double, qualityText: String) { rtt = rttMs; quality = qualityText }
-                                override fun onSettings(b: Int, m: String, sound: String, volume: Int) {
-                                    bpm = b; meter = m
-                                    audio.update(b, m.substringBefore("/").toIntOrNull() ?: 4, volume, sound)
-                                }
-                                override fun onStart(localTargetNs: Long, b: Int, m: String, sound: String, volume: Int) {
-                                    bpm = b; meter = m
-                                    audio.update(b, m.substringBefore("/").toIntOrNull() ?: 4, volume, sound)
-                                    audio.startAt(localTargetNs); playing = true
-                                }
-                                override fun onStop() { audio.stop(); playing = false }
-                                override fun onError(text: String) { error = text }
+                    AppTab.PLAYLISTS -> PlaylistsPage(
+                        playlists, playlistName, { playlistName = it }, selectedPlaylist, playlistSongs, selectedSong,
+                        isLeader,
+                        onCreate = {
+                            if (playlistName.isNotBlank()) {
+                                store.createPlaylist(playlistName.trim()); playlistName = ""; refreshLibrary(); publishLibrary()
                             }
-                            val client = SyncClient(listener)
-                            sync?.disconnect()
-                            sync = client
-                            onClient(client)
-                            client.connect(server)
                         },
-                        onDisconnect = {
-                            sync?.disconnect()
-                            sync = null
-                            room = ""
-                            peers = emptyList()
-                            status = "Отключено"
+                        onOpen = { selectedPlaylist = it; playlistSongs = store.songsInPlaylist(it.id) },
+                        onAddSelected = {
+                            selectedPlaylist?.let { p -> selectedSong?.let { store.addSongToPlaylist(p.id, it.id) } }
+                            refreshLibrary(); publishLibrary()
                         },
-                        onCreate = { sync?.create(roomCode, nickname) },
-                        onJoin = { sync?.join(roomCode, nickname) },
-                        onTransfer = { sync?.transfer(it) }
+                        onOpenSong = { chooseSong(it) }
                     )
+                    AppTab.ROOM -> RoomPage(
+                        serverRunning, serverIp, serverStatus, url, { url = it }, nickname, { nickname = it },
+                        roomCode, { roomCode = it.uppercase() }, status, room, isLeader, peers,
+                        syncQuality, rttMs, offsetNs, error,
+                        onToggleServer = {
+                            if (!serverRunning) {
+                                try {
+                                    context.startForegroundService(Intent(context, SyncServerService::class.java).setAction(SyncServerService.ACTION_START))
+                                    serverStatus = "Запускаю сервер…"
+                                    error = ""
+                                } catch (e: Exception) { error = e.message ?: "Не удалось запустить сервер" }
+                            } else {
+                                context.startService(Intent(context, SyncServerService::class.java).setAction(SyncServerService.ACTION_STOP))
+                                serverRunning = false
+                                serverIp = ""
+                                serverStatus = "Сервер выключен"
+                            }
+                        },
+                        onConnect = {
+                            if (url.isBlank()) error = "Укажи WebSocket адрес"
+                            else {
+                                error = ""
+                                client?.disconnect()
+                                client = SyncClient(listener).also { it.connect(url.trim()) }
+                            }
+                        },
+                        onDisconnect = { client?.disconnect(); client = null; room = ""; peers = emptyList(); status = "Отключено" },
+                        onCreate = { if (client == null) error = "Сначала подключись" else client?.create(roomCode, nickname) },
+                        onJoin = { if (client == null) error = "Сначала подключись" else client?.join(roomCode, nickname) },
+                        onLeave = { client?.leave(); room = ""; peers = emptyList() }
+                    )
+                    AppTab.SETTINGS -> SettingsPage(sound, { sound = it; updateTempo() }, volume, { volume = it; updateTempo() }, syncQuality)
                 }
             }
-            Row(
-                Modifier.fillMaxWidth().background(Color(0xFF0C1218)).padding(8.dp),
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            BottomBar(tab) { tab = it }
+        }
+    }
+}
+
+@Composable
+private fun HeaderBar(status: String, room: String, isLeader: Boolean) {
+    Row(
+        Modifier.fillMaxWidth().background(Bg).padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("▥", color = Accent, fontSize = 30.sp, fontWeight = FontWeight.Black)
+            Column {
+                Text("SYNC BEAT", color = White, fontSize = 19.sp, fontWeight = FontWeight.Black, letterSpacing = 1.5.sp)
+                Text("Музыкальная синхронизация", color = Muted, fontSize = 10.sp)
+            }
+        }
+        Column(horizontalAlignment = Alignment.End) {
+            Text(if (status.contains("установлено")) "● ONLINE" else "● OFFLINE", color = if (status.contains("установлено")) Accent else Muted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            if (room.isNotBlank()) Text(if (isLeader) "ЛИДЕР · $room" else "УЧАСТНИК · $room", color = Accent, fontSize = 9.sp)
+        }
+    }
+    HorizontalDivider(color = Color(0xFF28343D))
+}
+
+@Composable
+private fun BottomBar(selected: AppTab, onSelect: (AppTab) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().background(Color(0xFF0D141B)).padding(horizontal = 6.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.SpaceAround, verticalAlignment = Alignment.CenterVertically
+    ) {
+        AppTab.values().forEach { tab ->
+            val active = selected == tab
+            Column(
+                Modifier.weight(1f).padding(horizontal = 2.dp).background(if (active) Color(0xFF103B35) else Color.Transparent, RoundedCornerShape(16.dp))
+                    .clickable { onSelect(tab) }.padding(vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                listOf("Метроном" to "♬", "Песни" to "♫", "Настройки" to "⚙").forEachIndexed { index, pair ->
-                    val active = page == index
-                    Column(
-                        Modifier.weight(1f).clip(RoundedCornerShape(15.dp))
-                            .background(if (active) Color(0xFF103D36) else Color.Transparent)
-                            .clickable { page = index }.padding(vertical = 7.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(pair.second, color = if (active) Green else Gray, fontSize = 23.sp)
-                        Text(pair.first, color = if (active) Green else Gray, fontSize = 11.sp)
-                    }
-                }
+                Text(tab.glyph, color = if (active) Accent else Muted, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Text(tab.title, color = if (active) Accent else Muted, fontSize = 9.sp, maxLines = 1)
             }
         }
     }
 }
 
 @Composable
-private fun Panel(content: @Composable ColumnScope.() -> Unit) {
+private fun PageColumn(content: @Composable ColumnScope.() -> Unit) {
     Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Card).padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(9.dp),
-        content = content
-    )
+        Modifier.fillMaxSize().padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column(Modifier.weight(1f).fillMaxWidth().padding(bottom = 12.dp)) {
+            androidx.compose.foundation.rememberScrollState()
+            Column(Modifier.fillMaxSize().padding(bottom = 4.dp).verticalScroll(androidx.compose.foundation.rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+        }
+    }
 }
 
 @Composable
-private fun MetronomeTab(
-    bpm: Int, onBpm: (Int) -> Unit,
-    meter: String, onMeter: (String) -> Unit,
-    key: String, onKey: (String) -> Unit,
-    song: Song, songs: List<Song>, onSong: (Int) -> Unit,
-    playing: Boolean, onPlay: () -> Unit,
-    lyricsExpanded: Boolean, onLyricsToggle: () -> Unit
+private fun PanelCard(content: @Composable ColumnScope.() -> Unit) {
+    Card(
+        Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = Panel),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp), content = content) }
+}
+
+@Composable
+private fun SectionTitle(title: String, subtitle: String? = null) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(title, color = White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+        if (subtitle != null) Text(subtitle, color = Muted, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun TealButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
+    Button(
+        onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 48.dp),
+        shape = RoundedCornerShape(30.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color(0xFF06110F), disabledContainerColor = Color(0xFF34434A))
+    ) { Text(text, fontWeight = FontWeight.Bold) }
+}
+
+@Composable
+private fun OutlinePill(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    OutlinedButton(onClick = onClick, modifier = modifier.heightIn(min = 42.dp), shape = RoundedCornerShape(28.dp)) {
+        Text(text, color = Accent, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun MetronomePage(
+    bpm: Int, onBpm: (Int) -> Unit, meter: String, onMeter: (String) -> Unit,
+    sound: String, volume: Float, playing: Boolean, song: Song?, transpose: Int, activeBeat: Int, canControl: Boolean,
+    onStart: () -> Unit, onStop: () -> Unit, onPrevious: () -> Unit, onNext: () -> Unit,
+    onTranspose: (Int) -> Unit, onVolume: (Float) -> Unit, error: String
 ) {
-    var meterMenu by remember { mutableStateOf(false) }
-    var keyMenu by remember { mutableStateOf(false) }
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 17.dp, vertical = 7.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Текущая песня", color = Gray, fontSize = 12.sp)
-                Text(song.name, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+    PageColumn {
+        if (song != null) {
+            PanelCard {
+                Text("ТЕКУЩАЯ ПЕСНЯ", color = Muted, fontSize = 11.sp)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column(Modifier.weight(1f)) {
+                        Text(song.title, color = White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                        Text("${song.artist} · ${ChordTransposer.transpose(song.key, transpose)} · ${song.bpm} BPM", color = Muted, fontSize = 12.sp)
+                    }
+                    Text("♫", color = Accent, fontSize = 26.sp)
+                }
+                if (song.content.isNotBlank()) Text(ChordTransposer.transpose(song.content, transpose).take(300), color = White, fontSize = 13.sp, maxLines = 4, overflow = TextOverflow.Ellipsis)
             }
-            Text("‹", fontSize = 29.sp, modifier = Modifier.clickable {
-                val i = songs.indexOfFirst { it.id == song.id }
-                onSong(songs[(i - 1 + songs.size) % songs.size].id)
-            }.padding(6.dp))
-            Text("›", fontSize = 29.sp, modifier = Modifier.clickable {
-                val i = songs.indexOfFirst { it.id == song.id }
-                onSong(songs[(i + 1) % songs.size].id)
-            }.padding(6.dp))
         }
-        Panel {
-            Text("Темп (BPM)", color = Gray, modifier = Modifier.align(Alignment.CenterHorizontally))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                CircleButton("−") { onBpm(bpm - 1) }
-                Text("$bpm", fontSize = 51.sp, fontWeight = FontWeight.ExtraBold)
-                CircleButton("+") { onBpm(bpm + 1) }
+        PanelCard {
+            Text("Темп (BPM)", color = Muted, fontSize = 15.sp)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly) {
+                RoundControl("−", enabled = canControl) { onBpm((bpm - 1).coerceAtLeast(40)) }
+                Text("$bpm", color = White, fontSize = 58.sp, fontWeight = FontWeight.Black)
+                RoundControl("+", enabled = canControl) { onBpm((bpm + 1).coerceAtMost(300)) }
             }
-            Slider(value = bpm.toFloat(), onValueChange = { onBpm(it.toInt()) }, valueRange = 40f..220f,
-                colors = SliderDefaults.colors(thumbColor = Green, activeTrackColor = Green))
+            Slider(value = bpm.toFloat(), onValueChange = { onBpm(it.toInt()) }, enabled = canControl, valueRange = 40f..220f,
+                colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent, inactiveTrackColor = Color(0xFF4C4558)))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("40", color = Gray, fontSize = 12.sp)
-                Text("220", color = Gray, fontSize = 12.sp)
+                Text("40", color = Muted, fontSize = 11.sp); Text("220", color = Muted, fontSize = 11.sp)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                var expanded by remember { mutableStateOf(false) }
                 Box(Modifier.weight(1f)) {
-                    OutlinedButton(onClick = { meterMenu = true }, modifier = Modifier.fillMaxWidth()) { Text(meter) }
-                    DropdownMenu(expanded = meterMenu, onDismissRequest = { meterMenu = false }) {
-                        listOf("2/4", "3/4", "4/4", "5/4", "6/8", "7/8").forEach {
-                            DropdownMenuItem(text = { Text(it) }, onClick = { onMeter(it); meterMenu = false })
+                    OutlinePill(meter, { if (canControl) expanded = true }, Modifier.fillMaxWidth())
+                    DropdownMenu(expanded, { expanded = false }) {
+                        listOf("2/4","3/4","4/4","5/4","6/8","7/8","9/8","12/8").forEach {
+                            DropdownMenuItem(text = { Text(it) }, onClick = { onMeter(it); expanded = false })
                         }
                     }
                 }
-                Box(Modifier.weight(1.3f)) {
-                    OutlinedButton(onClick = { keyMenu = true }, modifier = Modifier.fillMaxWidth()) { Text("Тональность: $key") }
-                    DropdownMenu(expanded = keyMenu, onDismissRequest = { keyMenu = false }) {
-                        listOf("C", "D", "E", "F", "G", "A", "B", "Am", "Em", "Dm").forEach {
-                            DropdownMenuItem(text = { Text(it) }, onClick = { onKey(it); keyMenu = false })
-                        }
-                    }
-                }
+                OutlinePill("Тональность: ${song?.let { ChordTransposer.transpose(it.key, transpose) } ?: "—"}", { if (song != null) onTranspose(1) }, Modifier.weight(1.3f))
             }
         }
-        Panel {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Метроном", fontWeight = FontWeight.SemiBold)
-                Text(meter, color = Gray)
+        PanelCard {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Метроном", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text(meter, color = Muted, fontSize = 17.sp)
             }
-            val count = (meter.substringBefore("/").toIntOrNull() ?: 4).coerceIn(1, 8)
+            val beats = meter.substringBefore('/').toIntOrNull()?.coerceIn(1, 12) ?: 4
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                (1..count).forEach { beat ->
-                    Box(Modifier.size(51.dp).clip(CircleShape).background(if (beat == 1) Green else CardLight), contentAlignment = Alignment.Center) {
-                        Text("$beat", color = if (beat == 1) Color.Black else Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                repeat(beats.coerceAtMost(8)) { i ->
+                    val lit = playing && i == activeBeat
+                    Box(Modifier.size(58.dp).background(if (lit || (!playing && i == 0)) Accent else Panel2, CircleShape), contentAlignment = Alignment.Center) {
+                        Text("${i + 1}", color = if (lit || (!playing && i == 0)) Color(0xFF06110F) else White, fontSize = 23.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
-            Button(
-                onClick = onPlay,
-                modifier = Modifier.fillMaxWidth().height(52.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = if (playing) Color(0xFFB64D50) else GreenDark)
-            ) { Text(if (playing) "Ⅱ  СТОП" else "▶  СТАРТ", fontSize = 17.sp, fontWeight = FontWeight.Bold) }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = {
-                val i = songs.indexOfFirst { it.id == song.id }
-                onSong(songs[(i - 1 + songs.size) % songs.size].id)
-            }, modifier = Modifier.weight(1f)) { Text("◀ Предыдущая", fontSize = 11.sp) }
-            OutlinedButton(onClick = {
-                val i = songs.indexOfFirst { it.id == song.id }
-                onSong(songs[(i + 1) % songs.size].id)
-            }, modifier = Modifier.weight(1f)) { Text("Следующая ▶", fontSize = 11.sp) }
-        }
-        Panel {
-            Row(Modifier.fillMaxWidth().clickable { onLyricsToggle() }, horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Текст и аккорды", fontWeight = FontWeight.Bold)
-                Text(if (lyricsExpanded) "⌃" else "⌄", color = Green)
+            TealButton(if (playing) "Ⅱ  ПАУЗА / СТОП" else "▶  СТАРТ", { if (playing) onStop() else onStart() }, Modifier.fillMaxWidth())
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinePill("◂ Предыдущая", onPrevious, Modifier.weight(1f))
+                OutlinePill("Следующая ▸", onNext, Modifier.weight(1f))
             }
-            if (lyricsExpanded) Text(song.lyrics.ifBlank { "Добавь текст песни во вкладке «Песни»." }, lineHeight = 22.sp)
+            if (error.isNotBlank()) Text(error, color = Danger, fontSize = 12.sp)
         }
     }
 }
 
 @Composable
-private fun CircleButton(label: String, onClick: () -> Unit) {
-    Box(Modifier.size(47.dp).clip(CircleShape).background(CardLight).clickable { onClick() }, contentAlignment = Alignment.Center) {
-        Text(label, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+private fun RoundControl(label: String, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(Modifier.size(54.dp).background(Panel2, CircleShape).clickable(enabled = enabled) { onClick() }, contentAlignment = Alignment.Center) {
+        Text(label, color = if (enabled) White else Muted, fontSize = 28.sp, fontWeight = FontWeight.Bold)
     }
 }
 
 @Composable
-private fun SongsTab(
-    songs: List<Song>,
-    selectedId: Int,
-    editingId: Int,
-    onSelect: (Int) -> Unit,
-    onCreate: () -> Unit,
-    onSave: (Int, String, String, Int, String, String) -> Unit,
-    onDelete: (Int) -> Unit
+private fun SongsPage(
+    songs: List<Song>, search: String, onSearch: (String) -> Unit, selected: Song?, transpose: Int, isLeader: Boolean,
+    onSelect: (Song) -> Unit, onEdit: (Song) -> Unit, onNew: () -> Unit, onTranspose: (Int) -> Unit, onResetTranspose: () -> Unit,
+    editorOpen: Boolean, onCloseEditor: () -> Unit, title: String, onTitle: (String) -> Unit,
+    artist: String, onArtist: (String) -> Unit, key: String, onKey: (String) -> Unit,
+    songBpm: String, onSongBpm: (String) -> Unit, songMeter: String, onSongMeter: (String) -> Unit,
+    content: String, onContent: (String) -> Unit, onSave: () -> Unit, onDelete: () -> Unit,
+    holyUrl: String, onHolyUrl: (String) -> Unit, holyBusy: Boolean, holyMessage: String, onHolyImport: () -> Unit
 ) {
-    val item = songs.firstOrNull { it.id == editingId } ?: songs.first()
-    var title by remember(editingId) { mutableStateOf(item.name) }
-    var lyrics by remember(editingId) { mutableStateOf(item.lyrics) }
-    var bpm by remember(editingId) { mutableIntStateOf(item.bpm) }
-    var meter by remember(editingId) { mutableStateOf(item.meter) }
-    var key by remember(editingId) { mutableStateOf(item.key) }
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-        Text("Песни", fontSize = 27.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 8.dp))
-        Button(onClick = onCreate, modifier = Modifier.fillMaxWidth().height(46.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Green, contentColor = Color.Black)) {
-            Text("＋  Создать песню", fontWeight = FontWeight.Bold)
+    PageColumn {
+        SectionTitle("Песни", "${songs.size} песен в библиотеке")
+        OutlinedTextField(search, onSearch, Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Поиск песен…") }, shape = RoundedCornerShape(24.dp))
+        if (selected != null && !editorOpen) {
+            PanelCard {
+                Text(selected.title, color = White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Text("${selected.artist} · ${selected.bpm} BPM · ${selected.meter}", color = Muted, fontSize = 12.sp)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinePill("−", { onTranspose(-1) })
+                    Text("Тональность ${ChordTransposer.transpose(selected.key, transpose)}", color = Accent, fontWeight = FontWeight.Bold)
+                    OutlinePill("+", { onTranspose(1) })
+                    TextButton(onClick = onResetTranspose) { Text("Сброс", color = Muted) }
+                }
+                Text(ChordTransposer.transpose(selected.content, transpose), color = White, fontSize = 15.sp)
+                if (isLeader) OutlinePill("✎ Редактировать", { onEdit(selected) }, Modifier.fillMaxWidth())
+            }
         }
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            songs.forEach { song ->
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp))
-                        .background(if (song.id == selectedId) Color(0xFF24343A) else Card)
-                        .clickable { onSelect(song.id) }.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("♫", fontSize = 22.sp, modifier = Modifier.padding(end = 12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(song.name, fontWeight = FontWeight.Bold)
-                        Text("${song.bpm} BPM · ${song.meter} · ${song.key}", color = Gray, fontSize = 12.sp)
-                    }
-                    Text("⋮", color = Gray)
-                }
-            }
-            Surface(color = CardLight, shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)) {
-                Text("✎  Редактор", modifier = Modifier.fillMaxWidth().padding(12.dp), color = Green, fontWeight = FontWeight.Bold)
-            }
-            Panel {
-                Text("Название", color = Gray, fontSize = 12.sp)
-                OutlinedTextField(value = title, onValueChange = { title = it }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                Text("Текст и аккорды", color = Gray, fontSize = 12.sp)
-                OutlinedTextField(value = lyrics, onValueChange = { lyrics = it }, modifier = Modifier.fillMaxWidth().height(150.dp))
-                Text("Темп: $bpm BPM", color = Gray, fontSize = 12.sp)
-                Slider(value = bpm.toFloat(), onValueChange = { bpm = it.toInt() }, valueRange = 40f..220f)
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    listOf("3/4", "4/4", "6/8").forEach { value ->
-                        FilterChip(selected = meter == value, onClick = { meter = value }, label = { Text(value) })
-                    }
-                }
-                OutlinedTextField(value = key, onValueChange = { key = it }, label = { Text("Тональность") }, singleLine = true)
+        if (isLeader) TealButton("+ Добавить песню", onNew, Modifier.fillMaxWidth())
+        if (editorOpen && isLeader) {
+            PanelCard {
+                SectionTitle("Новая песня / редактирование")
+                Text("Импорт с HolyChords", color = Accent, fontWeight = FontWeight.Bold)
+                OutlinedTextField(holyUrl, onHolyUrl, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Ссылка на holychords.pro") })
+                TealButton(if (holyBusy) "Импортирую…" else "↓ Импортировать", onHolyImport, Modifier.fillMaxWidth(), !holyBusy)
+                if (holyMessage.isNotBlank()) Text(holyMessage, color = if (holyMessage.startsWith("Импортировано")) Accent else Muted, fontSize = 12.sp)
+                HorizontalDivider(color = Color(0xFF34414A))
+                OutlinedTextField(title, onTitle, Modifier.fillMaxWidth(), label = { Text("Название") }, singleLine = true)
+                OutlinedTextField(artist, onArtist, Modifier.fillMaxWidth(), label = { Text("Исполнитель") }, singleLine = true)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { onSave(item.id, title, lyrics, bpm, meter, key) }, modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Green, contentColor = Color.Black)) {
-                        Text("▣ Сохранить")
-                    }
-                    OutlinedButton(onClick = { onDelete(item.id) }) { Text("Удалить") }
+                    OutlinedTextField(key, onKey, Modifier.weight(1f), label = { Text("Тональность") }, singleLine = true)
+                    OutlinedTextField(songBpm, onSongBpm, Modifier.weight(1f), label = { Text("BPM") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                 }
+                OutlinedTextField(songMeter, onSongMeter, Modifier.fillMaxWidth(), label = { Text("Размер") }, singleLine = true)
+                OutlinedTextField(content, onContent, Modifier.fillMaxWidth(), label = { Text("Текст и аккорды") }, minLines = 6)
+                TealButton("Сохранить песню", onSave, Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinePill("Отмена", onCloseEditor, Modifier.weight(1f))
+                    OutlinePill("Удалить", onDelete, Modifier.weight(1f))
+                }
+            }
+        }
+        val filtered = songs.filter { it.title.contains(search, true) || it.artist.contains(search, true) }
+        if (filtered.isEmpty()) Text("Песен пока нет. Добавь первую песню или импортируй её по ссылке.", color = Muted)
+        filtered.forEach { song ->
+            Row(
+                Modifier.fillMaxWidth().background(if (selected?.id == song.id) Color(0xFF103A35) else Panel, RoundedCornerShape(15.dp))
+                    .clickable { onSelect(song) }.padding(13.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(song.title, color = White, fontWeight = FontWeight.SemiBold)
+                    Text("${song.artist} · ${song.key} · ${song.bpm} BPM", color = Muted, fontSize = 11.sp)
+                }
+                Text("›", color = Accent, fontSize = 25.sp)
+            }
+        }
+        if (!isLeader) Text("Библиотека синхронизируется с лидером. Редактирование доступно только лидеру.", color = Muted, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun PlaylistsPage(
+    playlists: List<SongPlaylist>, playlistName: String, onName: (String) -> Unit,
+    selected: SongPlaylist?, playlistSongs: List<Song>, selectedSong: Song?, isLeader: Boolean,
+    onCreate: () -> Unit, onOpen: (SongPlaylist) -> Unit, onAddSelected: () -> Unit, onOpenSong: (Song) -> Unit
+) {
+    PageColumn {
+        SectionTitle("Плейлисты", "Подготовь порядок песен для служения")
+        if (isLeader) {
+            PanelCard {
+                OutlinedTextField(playlistName, onName, Modifier.fillMaxWidth(), label = { Text("Название плейлиста") }, singleLine = true)
+                TealButton("+ Создать плейлист", onCreate, Modifier.fillMaxWidth())
+            }
+        }
+        playlists.forEach { playlist ->
+            Row(
+                Modifier.fillMaxWidth().background(if (selected?.id == playlist.id) Color(0xFF103A35) else Panel, RoundedCornerShape(15.dp))
+                    .clickable { onOpen(playlist) }.padding(15.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("☷", color = Accent, fontSize = 23.sp)
+                Spacer(Modifier.width(12.dp))
+                Text(playlist.name, color = White, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Text("›", color = Accent, fontSize = 24.sp)
+            }
+        }
+        if (selected != null) {
+            PanelCard {
+                SectionTitle(selected.name, "${playlistSongs.size} песен")
+                if (isLeader) OutlinePill("+ Добавить выбранную песню", onAddSelected, Modifier.fillMaxWidth())
+                playlistSongs.forEachIndexed { index, song ->
+                    Row(Modifier.fillMaxWidth().clickable { onOpenSong(song) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("${index + 1}", color = Accent, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.width(12.dp))
+                        Text(song.title, color = White, modifier = Modifier.weight(1f))
+                        Text("›", color = Muted)
+                    }
+                }
+            }
+        }
+        if (playlists.isEmpty()) Text("Создай первый плейлист, например «Воскресное служение».", color = Muted)
+    }
+}
+
+@Composable
+private fun RoomPage(
+    serverRunning: Boolean, serverIp: String, serverStatus: String, url: String, onUrl: (String) -> Unit,
+    nickname: String, onNickname: (String) -> Unit, roomCode: String, onRoomCode: (String) -> Unit,
+    status: String, room: String, isLeader: Boolean, peers: List<Peer>, quality: String, rtt: Double, offset: Long, error: String,
+    onToggleServer: () -> Unit, onConnect: () -> Unit, onDisconnect: () -> Unit,
+    onCreate: () -> Unit, onJoin: () -> Unit, onLeave: () -> Unit
+) {
+    PageColumn {
+        SectionTitle("Комната", "Синхронизация устройств по локальной сети")
+        PanelCard {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Column(Modifier.weight(1f)) {
+                    Text(if (serverRunning) "Сервер запущен" else "Сервер выключен", color = if (serverRunning) Accent else White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text(serverStatus, color = Muted, fontSize = 11.sp)
+                }
+                Text("⌁", color = Accent, fontSize = 30.sp)
+            }
+            if (serverIp.isNotBlank()) {
+                Text("IP-адрес для команды", color = Muted, fontSize = 11.sp)
+                Text("ws://$serverIp:8080", color = White, fontWeight = FontWeight.Bold)
+            }
+            TealButton(if (serverRunning) "■ Остановить сервер" else "▶ Запустить сервер на телефоне", onToggleServer, Modifier.fillMaxWidth())
+            Text("Телефоны должны быть в одной Wi‑Fi сети. Компьютер не нужен.", color = Muted, fontSize = 11.sp)
+        }
+        PanelCard {
+            SectionTitle("Подключение")
+            OutlinedTextField(url, onUrl, Modifier.fillMaxWidth(), label = { Text("Адрес WebSocket") }, placeholder = { Text("ws://192.168.1.10:8080") }, singleLine = true)
+            OutlinedTextField(nickname, onNickname, Modifier.fillMaxWidth(), label = { Text("Имя участника") }, singleLine = true)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TealButton("Подключиться", onConnect, Modifier.weight(1f))
+                OutlinePill("Отключить", onDisconnect, Modifier.weight(1f))
+            }
+            OutlinedTextField(roomCode, onRoomCode, Modifier.fillMaxWidth(), label = { Text("Код комнаты") }, singleLine = true)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TealButton("Создать", onCreate, Modifier.weight(1f))
+                OutlinePill("Войти", onJoin, Modifier.weight(1f))
+                if (room.isNotBlank()) OutlinePill("Выйти", onLeave)
+            }
+            Text("Статус: $status", color = Muted, fontSize = 11.sp)
+            if (room.isNotBlank()) Text("Комната $room · ${if (isLeader) "Лидер" else "Участник"}", color = Accent, fontWeight = FontWeight.Bold)
+            Text("Синхронизация: $quality · RTT ${"%.1f".format(rtt)} мс · смещение ${offset / 1_000_000} мс", color = Muted, fontSize = 11.sp)
+            if (error.isNotBlank()) Text(error, color = Danger, fontSize = 12.sp)
+        }
+        PanelCard {
+            SectionTitle("Участники", "${peers.size} подключено")
+            peers.forEach { peer ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(peer.nickname, color = White)
+                    Text(if (peer.leader) "ЛИДЕР" else "ONLINE", color = Accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                }
+                HorizontalDivider(color = Color(0xFF2A3640))
             }
         }
     }
 }
 
 @Composable
-private fun SettingsTab(
-    nickname: String, onNickname: (String) -> Unit,
-    server: String, onServer: (String) -> Unit,
-    roomCode: String, onRoomCode: (String) -> Unit,
-    status: String, room: String, peers: List<Peer>, isHost: Boolean,
-    quality: String, rtt: Double, error: String,
-    onConnect: () -> Unit, onDisconnect: () -> Unit,
-    onCreate: () -> Unit, onJoin: () -> Unit, onTransfer: (String) -> Unit
-) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 17.dp, vertical = 7.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("Настройки", fontSize = 27.sp, fontWeight = FontWeight.Bold)
-        Panel {
-            Text("♙  Мой профиль", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Text("Никнейм", color = Gray, fontSize = 12.sp)
-            OutlinedTextField(value = nickname, onValueChange = onNickname, modifier = Modifier.fillMaxWidth(), singleLine = true)
+private fun SettingsPage(sound: String, onSound: (String) -> Unit, volume: Float, onVolume: (Float) -> Unit, syncQuality: String) {
+    PageColumn {
+        SectionTitle("Настройки", "Звук и работа приложения")
+        PanelCard {
+            Text("Звук метронома", color = White, fontWeight = FontWeight.Bold)
+            listOf("classic" to "Классический", "wood" to "Деревянный", "soft" to "Мягкий", "digital" to "Цифровой").forEach { (id, label) ->
+                Row(Modifier.fillMaxWidth().clickable { onSound(id) }.padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (sound == id) "●" else "○", color = Accent)
+                    Spacer(Modifier.width(12.dp))
+                    Text(label, color = White)
+                }
+            }
+            Text("Громкость ${(volume * 100).toInt()}%", color = Muted)
+            Slider(volume, onVolume, colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent))
         }
-        Panel {
-            Text("♧  Команда", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                Button(onClick = onCreate, modifier = Modifier.weight(1f).height(60.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Green, contentColor = Color.Black)) {
-                    Text("＋ Создать команду", textAlign = TextAlign.Center)
-                }
-                OutlinedButton(onClick = onJoin, modifier = Modifier.weight(1f).height(60.dp)) {
-                    Text("↗ Присоединиться", textAlign = TextAlign.Center)
-                }
-            }
-            Text("IP для подключения", color = Gray, fontSize = 12.sp)
-            OutlinedTextField(value = server, onValueChange = onServer, modifier = Modifier.fillMaxWidth(), singleLine = true)
-            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                Button(onClick = onConnect, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = GreenDark)) {
-                    Text("Подключить")
-                }
-                OutlinedButton(onClick = onDisconnect, modifier = Modifier.weight(1f)) { Text("Отключить") }
-            }
-            OutlinedTextField(value = roomCode, onValueChange = onRoomCode, modifier = Modifier.fillMaxWidth(),
-                singleLine = true, label = { Text("ID команды") })
-            Text("Команда: ${if (room.isBlank()) roomCode else room}", color = Green, fontWeight = FontWeight.Bold)
-            Text("Статус: $status", color = Gray, fontSize = 12.sp)
-            Text("Синхронизация: $quality · RTT ${"%.1f".format(rtt)} ms", color = Gray, fontSize = 11.sp)
-            if (error.isNotBlank()) Text(error, color = Color(0xFFFF8888), fontSize = 12.sp)
-        }
-        Panel {
-            Text("♧  Участники (${peers.size})", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            if (peers.isEmpty()) Text("Пока нет подключённых участников", color = Gray, fontSize = 12.sp)
-            peers.forEach { peer ->
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("●", color = Gray, fontSize = 23.sp)
-                    Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                        Text(peer.nickname, fontWeight = FontWeight.Bold)
-                        Text(if (peer.leader) "Организатор" else "Подключён", color = Gray, fontSize = 11.sp)
-                    }
-                    if (isHost && !peer.leader) {
-                        OutlinedButton(onClick = { onTransfer(peer.id) }) { Text("Передать") }
-                    }
-                }
-                Divider(color = Color(0xFF35424D))
-            }
+        PanelCard {
+            Text("Состояние синхронизации", color = White, fontWeight = FontWeight.Bold)
+            Text(syncQuality, color = Accent)
+            Text("Для наилучшего результата подключи все устройства к одной точке Wi‑Fi и отключи энергосбережение для приложения.", color = Muted, fontSize = 12.sp)
         }
     }
 }

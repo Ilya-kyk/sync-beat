@@ -39,33 +39,41 @@ class AudioEngine {
         this.sound = sound
     }
 
+    @Synchronized
     fun startAt(localMonotonicNs: Long) {
+        if (running.get()) stopLocked()
         targetStartNs = localMonotonicNs
         beatNumber = 0
-        if (running.get()) {
-            isPlaying = true
-            return
-        }
         val minBuffer = AudioTrack.getMinBufferSize(
             sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(2048)
         val bufferBytes = (minBuffer * 2).coerceAtLeast(4096)
-        val audioTrack = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder().setSampleRate(sampleRate)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
-            )
-            .setBufferSizeInBytes(bufferBytes)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        val attributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
             .build()
+        val format = AudioFormat.Builder().setSampleRate(sampleRate)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
+        val audioTrack = try {
+            AudioTrack.Builder()
+                .setAudioAttributes(attributes).setAudioFormat(format)
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .build()
+        } catch (_: Throwable) {
+            AudioTrack.Builder()
+                .setAudioAttributes(attributes).setAudioFormat(format)
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        }
+        if (audioTrack.state != AudioTrack.STATE_INITIALIZED) {
+            audioTrack.release()
+            isPlaying = false
+            return
+        }
         track = audioTrack
         running.set(true)
         isPlaying = true
@@ -138,11 +146,18 @@ class AudioEngine {
         }
     }
 
-    fun stop() {
+    @Synchronized
+    private fun stopLocked() {
         if (!running.get()) { isPlaying = false; return }
         running.set(false)
         try { track?.pause() } catch (_: Throwable) {}
+        try { writer?.join(800L) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        writer = null
+        isPlaying = false
     }
+
+    @Synchronized
+    fun stop() = stopLocked()
 
     fun release() = stop()
 }

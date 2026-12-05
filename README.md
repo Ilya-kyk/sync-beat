@@ -57,8 +57,61 @@ The present build does **not** yet implement per-device acoustic loopback calibr
 This is the native synchronization core. It does not yet include the full song library, cloud database, setlists, account system, secure room pairing, or persistent server storage. Those should be added after measuring the synchronization engine on the actual target phones. For production use, add room PIN/authentication, message validation/rate limits, foreground service with audio focus handling, reconnect/rejoin state recovery, Android device compatibility testing, and automated synchronization tests.
 
 
-## UI refresh
-- Reworked the native Compose interface into three bottom-navigation tabs: Metronome, Songs, Settings.
-- Added song list/editor, lyrics/chords text field, transpose helper, song metadata, and local team panel.
-- Song data is currently held in memory and is reset when the app process is cleared; Room persistence is a separate next step.
-- Existing AudioEngine and SyncClient sources are retained.
+## Important connection notes
+- The WebSocket address must be the LAN IPv4 address of the computer running `npm start`, not the phone's address. Example: `ws://192.168.1.20:8080`.
+- Start the Node server before connecting. All phones and the server computer must use the same Wi-Fi network.
+- Wait for the app status to say `Соединение установлено` before creating or joining a room.
+- The Android UI now applies safe drawing insets so content stays below the status bar and above system navigation.
+
+
+## Host the sync server directly on an Android phone (no computer)
+The Android app now includes an embedded WebSocket server. The Node.js server folder is optional and is not needed for phone-hosted sessions.
+
+1. Install and open the app on the phone that will host the group session.
+2. Connect that phone to the same Wi-Fi network as the other musicians.
+3. Open **Локальная Wi-Fi комната** and tap **Запустить сервер на этом телефоне**.
+4. The app displays an address such as `ws://192.168.1.25:8080`.
+5. On the host phone, tap **Подключиться** (the app fills `ws://127.0.0.1:8080` automatically), then create a room.
+6. On every other phone, enter the displayed host address, tap **Подключиться**, and join the same room code.
+
+Keep the host app open and the phone awake during rehearsal. The app keeps the screen on while it is open. If Android closes the app or the host phone leaves the Wi-Fi network, the server stops and the other phones disconnect. Use a normal Wi-Fi network, not guest Wi-Fi/client-isolated mode.
+
+
+## Song library, transposition and playlists
+- The leader's phone stores songs and playlists in a local SQLite database (`syncbeat_songs.db`).
+- Song fields: title, artist, key, BPM, meter, lyrics/chords.
+- The leader publishes the library to the room. Followers receive a read-only local copy and see library changes over the WebSocket server.
+- The leader can select a song and share the selected song and semitone transposition with connected devices.
+- Chord transposition supports common chord suffixes (minor, major, diminished, augmented, suspended, extensions) and slash chords such as `C/E`.
+- Playlists have custom names and can contain songs from the library.
+
+
+## Phone song library workflow
+1. On the leader phone, start the embedded server, connect to `127.0.0.1`, and create the room.
+2. Add songs in **Библиотека песен**. Enter chord names in the text/content field alongside the lyrics.
+3. Create named playlists in **Плейлисты**, select a playlist, then select a song and add it.
+4. Connected devices receive the song library and playlists automatically. They can open songs and see the leader's current selection and transposition.
+5. Use `−` / `+` in the selected song view to transpose by semitones. The leader's transposition is broadcast to the room.
+6. The leader's database is persistent on the phone. Followers keep a local synchronized, read-only copy for display.
+
+
+## Import songs from HolyChords
+- Only the leader can import a song from a URL.
+- Paste a public song page URL such as `https://holychords.pro/6119` into the **Импорт с HolyChords** field in the song library.
+- The importer downloads the public HTTPS page, extracts the page title/artist where available, song text and chord lines, and reads BPM/key/meter when exposed on the page. If the page does not expose a key, the first chord is used as a best-effort initial key.
+- The imported song is saved in the leader's SQLite library and the library is broadcast to connected team members.
+- Review the imported song before rehearsal: source page layouts can change, and some pages may omit chords or require access. If automatic extraction fails, create/edit the song manually and paste the visible chart.
+- Import is limited to public pages on `holychords.pro`; it does not sign in, bypass access controls, or fetch protected content. Only import and share material you are allowed to use.
+
+
+## SyncBeat 1.3 product pass
+- Redesigned the app shell to match the supplied dark, teal SyncBeat reference: five bottom tabs (Metronome, Songs, Playlists, Room, Settings), dark panels, high-contrast text, tempo controls, song list, chord view, and room status.
+- Added a custom launcher icon in legacy density buckets and an adaptive icon for Android 8+.
+- The metronome's click engine uses AudioTrack PCM frame scheduling and a common server monotonic clock target. Room start/state messages are rescheduled to the next common beat if a message arrives after its original target.
+- WebSocket clients retry a dropped connection with bounded exponential backoff and attempt to rejoin their previous room. If a disconnected leader returns after the room disappeared, it can recreate the room.
+- The phone-hosted room server sends the library and selected-song state to joining clients and broadcasts library/song/tempo changes.
+- Build in Android Studio: open the `sync-beat-android` folder, let Gradle sync, then Build > Build APK(s). The archive contains source code, not a prebuilt APK. Validate the app on at least two real Android phones on the same Wi-Fi before using it live.
+
+
+## Android foreground server
+The leader's embedded WebSocket server is hosted by `SyncServerService`, an Android foreground service. It displays a persistent notification and is not tied to the lifetime of the Activity; stop it from the Room tab. Android may still stop services under extreme battery-management conditions, so exclude SyncBeat from aggressive battery optimization on the leader phone.

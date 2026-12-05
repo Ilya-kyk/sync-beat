@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 data class Song(
     val id: Long,
@@ -18,7 +19,7 @@ data class Song(
 )
 data class SongPlaylist(val id: Long, val name: String)
 
-class SongStore(context: Context) : SQLiteOpenHelper(context, "syncbeat_songs.db", null, 1) {
+class SongStore(context: Context) : SQLiteOpenHelper(context, "syncbeat_songs.db", null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE songs(
             id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, artist TEXT NOT NULL DEFAULT '',
@@ -29,7 +30,25 @@ class SongStore(context: Context) : SQLiteOpenHelper(context, "syncbeat_songs.db
             playlist_id INTEGER NOT NULL, song_id INTEGER NOT NULL,
             position INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(playlist_id,song_id))""")
     }
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            fun remapIds(table: String, linkTable: String?, linkColumn: String?) {
+                val oldIds = mutableListOf<Long>()
+                db.rawQuery("SELECT id FROM $table", null).use { c -> while (c.moveToNext()) oldIds.add(c.getLong(0)) }
+                oldIds.forEach { oldId ->
+                    val newId = (UUID.randomUUID().mostSignificantBits and Long.MAX_VALUE).coerceAtLeast(1L)
+                    val values = ContentValues().apply { put("id", newId) }
+                    db.update(table, values, "id=?", arrayOf(oldId.toString()))
+                    if (linkTable != null && linkColumn != null) {
+                        val linkValues = ContentValues().apply { put(linkColumn, newId) }
+                        db.update(linkTable, linkValues, "$linkColumn=?", arrayOf(oldId.toString()))
+                    }
+                }
+            }
+            remapIds("songs", "playlist_songs", "song_id")
+            remapIds("playlists", "playlist_songs", "playlist_id")
+        }
+    }
 
     fun allSongs(): List<Song> {
         val out = mutableListOf<Song>()
@@ -38,13 +57,17 @@ class SongStore(context: Context) : SQLiteOpenHelper(context, "syncbeat_songs.db
         }
         return out
     }
+    private fun newStableId(): Long = (UUID.randomUUID().mostSignificantBits and Long.MAX_VALUE).coerceAtLeast(1L)
+
     fun saveSong(song: Song): Long {
+        val id = if (song.id == 0L) newStableId() else song.id
         val v = ContentValues().apply {
+            put("id", id)
             put("title", song.title); put("artist", song.artist); put("song_key", song.key)
             put("bpm", song.bpm.coerceIn(40,300)); put("meter", song.meter); put("content", song.content)
         }
-        return if (song.id == 0L) writableDatabase.insert("songs", null, v)
-        else { writableDatabase.update("songs", v, "id=?", arrayOf(song.id.toString())); song.id }
+        writableDatabase.insertWithOnConflict("songs", null, v, SQLiteDatabase.CONFLICT_REPLACE)
+        return id
     }
     fun deleteSong(id: Long) {
         writableDatabase.beginTransaction()
@@ -62,8 +85,18 @@ class SongStore(context: Context) : SQLiteOpenHelper(context, "syncbeat_songs.db
         return out
     }
     fun createPlaylist(name: String): Long {
-        val v = ContentValues().apply { put("name", name.trim()) }
-        return writableDatabase.insertWithOnConflict("playlists", null, v, SQLiteDatabase.CONFLICT_IGNORE)
+        val clean = name.trim()
+        if (clean.isBlank()) return -1L
+        val existing = readableDatabase.rawQuery("SELECT id FROM playlists WHERE name=? COLLATE NOCASE LIMIT 1", arrayOf(clean)).use { c ->
+            if (c.moveToFirst()) c.getLong(0) else 0L
+        }
+        if (existing != 0L) return existing
+        val id = newStableId()
+        val v = ContentValues().apply { put("id", id); put("name", clean) }
+        val result = writableDatabase.insertWithOnConflict("playlists", null, v, SQLiteDatabase.CONFLICT_IGNORE)
+        return if (result == -1L) {
+            readableDatabase.rawQuery("SELECT id FROM playlists WHERE name=? COLLATE NOCASE LIMIT 1", arrayOf(clean)).use { c -> if (c.moveToFirst()) c.getLong(0) else -1L }
+        } else id
     }
     fun addSongToPlaylist(playlistId: Long, songId: Long) {
         var nextPosition = 0
@@ -102,35 +135,57 @@ class SongStore(context: Context) : SQLiteOpenHelper(context, "syncbeat_songs.db
     }
 
     fun importLibrary(root: JSONObject) {
+        // Merge by stable IDs. A device receiving another member's library must not
+        // delete songs/playlists it created while offline.
         val db = writableDatabase
         db.beginTransaction()
         try {
-            db.delete("playlist_songs", null, null)
-            db.delete("playlists", null, null)
-            db.delete("songs", null, null)
             val songs = root.optJSONArray("songs") ?: JSONArray()
             val idMap = mutableMapOf<Long, Long>()
             for (i in 0 until songs.length()) {
-                val s = songs.optJSONObject(i) ?: continue
+                val song = songs.optJSONObject(i) ?: continue
+                val remoteId = song.optLong("id")
+                if (remoteId <= 0L) continue
                 val values = ContentValues().apply {
-                    put("id", s.optLong("id"))
-                    put("title", s.optString("title")); put("artist", s.optString("artist"))
-                    put("song_key", s.optString("key", "C")); put("bpm", s.optInt("bpm", 120))
-                    put("meter", s.optString("meter", "4/4")); put("content", s.optString("content"))
+                    put("id", remoteId)
+                    put("title", song.optString("title")); put("artist", song.optString("artist"))
+                    put("song_key", song.optString("key", "C")); put("bpm", song.optInt("bpm", 120).coerceIn(40,300))
+                    put("meter", song.optString("meter", "4/4")); put("content", song.optString("content"))
                 }
-                val newId = db.insert("songs", null, values)
-                idMap[s.optLong("id")] = newId
+                db.insertWithOnConflict("songs", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+                idMap[remoteId] = remoteId
             }
             val playlists = root.optJSONArray("playlists") ?: JSONArray()
             for (i in 0 until playlists.length()) {
-                val p = playlists.optJSONObject(i) ?: continue
-                val v = ContentValues().apply { put("id", p.optLong("id")); put("name", p.optString("name")) }
-                val pid = db.insertWithOnConflict("playlists", null, v, SQLiteDatabase.CONFLICT_IGNORE)
-                if (pid <= 0) continue
-                val ids = p.optJSONArray("songIds") ?: JSONArray()
+                val playlist = playlists.optJSONObject(i) ?: continue
+                val remotePlaylistId = playlist.optLong("id")
+                val name = playlist.optString("name").trim()
+                if (name.isBlank()) continue
+                var localPlaylistId = if (remotePlaylistId > 0L) remotePlaylistId else 0L
+                val byName = db.rawQuery("SELECT id FROM playlists WHERE name=? COLLATE NOCASE LIMIT 1", arrayOf(name)).use { c ->
+                    if (c.moveToFirst()) c.getLong(0) else 0L
+                }
+                if (byName != 0L) localPlaylistId = byName
+                else if (localPlaylistId > 0L) {
+                    val values = ContentValues().apply { put("id", localPlaylistId); put("name", name) }
+                    val inserted = db.insertWithOnConflict("playlists", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+                    if (inserted == -1L) {
+                        localPlaylistId = db.rawQuery("SELECT id FROM playlists WHERE name=? COLLATE NOCASE LIMIT 1", arrayOf(name)).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+                    }
+                } else {
+                    val values = ContentValues().apply { put("name", name) }
+                    localPlaylistId = db.insertWithOnConflict("playlists", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+                }
+                if (localPlaylistId <= 0L) continue
+                val ids = playlist.optJSONArray("songIds") ?: JSONArray()
                 for (j in 0 until ids.length()) {
-                    val sid = idMap[ids.optLong(j)] ?: continue
-                    val link = ContentValues().apply { put("playlist_id", pid); put("song_id", sid); put("position", j) }
+                    val remoteSongId = ids.optLong(j)
+                    val localSongId = idMap[remoteSongId] ?: remoteSongId
+                    val exists = db.rawQuery("SELECT 1 FROM songs WHERE id=?", arrayOf(localSongId.toString())).use { it.moveToFirst() }
+                    if (!exists) continue
+                    val link = ContentValues().apply {
+                        put("playlist_id", localPlaylistId); put("song_id", localSongId); put("position", j)
+                    }
                     db.insertWithOnConflict("playlist_songs", null, link, SQLiteDatabase.CONFLICT_IGNORE)
                 }
             }

@@ -40,7 +40,7 @@ class AudioEngine {
     }
 
     @Synchronized
-    fun startAt(localMonotonicNs: Long) {
+    fun startAt(localMonotonicNs: Long): Boolean {
         if (running.get()) stopLocked()
         targetStartNs = localMonotonicNs
         beatNumber = 0
@@ -56,31 +56,37 @@ class AudioEngine {
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
         val audioTrack = try {
-            AudioTrack.Builder()
-                .setAudioAttributes(attributes).setAudioFormat(format)
-                .setBufferSizeInBytes(bufferBytes)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                .build()
+            try {
+                AudioTrack.Builder()
+                    .setAudioAttributes(attributes).setAudioFormat(format)
+                    .setBufferSizeInBytes(bufferBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    .build()
+            } catch (_: Throwable) {
+                AudioTrack.Builder()
+                    .setAudioAttributes(attributes).setAudioFormat(format)
+                    .setBufferSizeInBytes(bufferBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+            }
         } catch (_: Throwable) {
-            AudioTrack.Builder()
-                .setAudioAttributes(attributes).setAudioFormat(format)
-                .setBufferSizeInBytes(bufferBytes)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
+            isPlaying = false
+            return false
         }
         if (audioTrack.state != AudioTrack.STATE_INITIALIZED) {
             audioTrack.release()
             isPlaying = false
-            return
+            return false
         }
         track = audioTrack
         running.set(true)
         isPlaying = true
-        writer = Thread({ renderLoop(audioTrack) }, "SyncBeat-Audio").apply {
-            priority = Process.THREAD_PRIORITY_AUDIO
-            start()
-        }
+        writer = Thread({
+            try { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) } catch (_: Throwable) {}
+            renderLoop(audioTrack)
+        }, "SyncBeat-Audio").apply { start() }
+        return true
     }
 
     private fun renderLoop(at: AudioTrack) {

@@ -105,6 +105,8 @@ private fun SyncBeatScreen(audio: AudioEngine) {
     var selectedSong by remember { mutableStateOf<Song?>(null) }
     var selectedPlaylist by remember { mutableStateOf<SongPlaylist?>(null) }
     var playlistSongs by remember { mutableStateOf(emptyList<Song>()) }
+    var activePlaylistQueue by remember { mutableStateOf(emptyList<Song>()) }
+    var activePlaylistIndex by remember { mutableIntStateOf(0) }
     var transpose by remember { mutableIntStateOf(0) }
     var search by remember { mutableStateOf("") }
     var editorOpen by remember { mutableStateOf(false) }
@@ -164,9 +166,10 @@ private fun SyncBeatScreen(audio: AudioEngine) {
         playlistSongs = selectedPlaylist?.let { store.songsInPlaylist(it.id) } ?: emptyList()
     }
     fun publishLibrary() {
-        if (isLeader && inRoom) client?.sendLibrary(store.exportLibrary())
+        if (inRoom) client?.sendLibrary(store.exportLibrary())
     }
-    fun chooseSong(song: Song, publish: Boolean = true) {
+    fun chooseSong(song: Song, publish: Boolean = true, keepPlaylistQueue: Boolean = false) {
+        if (!keepPlaylistQueue) { activePlaylistQueue = emptyList(); activePlaylistIndex = 0 }
         selectedSong = song
         transpose = 0
         bpm = song.bpm
@@ -192,13 +195,20 @@ private fun SyncBeatScreen(audio: AudioEngine) {
 
     val listener = remember {
         object : SyncClient.Listener {
-            override fun onStatus(text: String) { status = text }
+            override fun onStatus(text: String) {
+                status = text
+                if (text.startsWith("Нет соединения") || text == "Соединение закрыто") {
+                    room = ""
+                    leaderId = ""
+                    peers = emptyList()
+                }
+            }
             override fun onConnected(id: String) { myId = id }
             override fun onRoom(code: String, leader: String, members: List<Peer>) {
                 room = code
                 leaderId = leader
                 peers = members
-                if (leader == myId) client?.sendLibrary(store.exportLibrary())
+                client?.sendLibrary(store.exportLibrary())
             }
             override fun onClock(offset: Long, rtt: Double, quality: String) {
                 offsetNs = offset; rttMs = rtt; syncQuality = quality
@@ -210,15 +220,14 @@ private fun SyncBeatScreen(audio: AudioEngine) {
             override fun onStart(target: Long, b: Int, m: String, s: String, v: Int) {
                 bpm = b; meter = m; sound = s; volume = v / 100f
                 audio.update(b, m.substringBefore('/').toIntOrNull() ?: 4, v, s)
-                audio.startAt(target); playing = true
+                playing = audio.startAt(target)
+                if (!playing) error = "Не удалось запустить аудио. Проверь громкость и перезапусти приложение."
             }
             override fun onStop() { audio.stop(); playing = false }
             override fun onError(text: String) { error = text }
             override fun onLibrary(library: org.json.JSONObject) {
-                if (leaderId != myId) {
-                    store.importLibrary(library)
-                    refreshLibrary()
-                }
+                store.importLibrary(library)
+                refreshLibrary()
             }
             override fun onSelectedSong(songId: Long, semitones: Int) {
                 transpose = semitones
@@ -256,8 +265,8 @@ private fun SyncBeatScreen(audio: AudioEngine) {
                                 client?.start(bpm, meter, sound, (volume * 100).toInt())
                             } else {
                                 audio.update(bpm, meter.substringBefore('/').toIntOrNull() ?: 4, (volume * 100).toInt(), sound)
-                                audio.startAt(System.nanoTime() + 1_000_000_000L)
-                                playing = true
+                                playing = audio.startAt(System.nanoTime() + 1_000_000_000L)
+                                if (!playing) error = "Не удалось запустить аудио на этом устройстве"
                             }
                         },
                         onStop = {
@@ -268,19 +277,35 @@ private fun SyncBeatScreen(audio: AudioEngine) {
                             }
                         },
                         onPrevious = {
-                            val i = songs.indexOfFirst { it.id == selectedSong?.id }
-                            if (songs.isNotEmpty()) chooseSong(songs[(i - 1).coerceAtLeast(0)])
+                            if (activePlaylistQueue.isNotEmpty()) {
+                                activePlaylistIndex = (activePlaylistIndex - 1).coerceAtLeast(0)
+                                chooseSong(activePlaylistQueue[activePlaylistIndex], keepPlaylistQueue = true)
+                            } else {
+                                val i = songs.indexOfFirst { it.id == selectedSong?.id }
+                                if (songs.isNotEmpty()) chooseSong(songs[(i - 1).coerceAtLeast(0)])
+                            }
                         },
                         onNext = {
-                            val i = songs.indexOfFirst { it.id == selectedSong?.id }
-                            if (songs.isNotEmpty()) chooseSong(songs[(i + 1).coerceAtMost(songs.lastIndex)])
+                            if (activePlaylistQueue.isNotEmpty()) {
+                                if (activePlaylistIndex < activePlaylistQueue.lastIndex) {
+                                    activePlaylistIndex++
+                                    chooseSong(activePlaylistQueue[activePlaylistIndex], keepPlaylistQueue = true)
+                                } else {
+                                    if (inRoom) client?.stop() else audio.stop()
+                                    playing = false
+                                    activePlaylistQueue = emptyList(); activePlaylistIndex = 0
+                                }
+                            } else {
+                                val i = songs.indexOfFirst { it.id == selectedSong?.id }
+                                if (songs.isNotEmpty()) chooseSong(songs[(i + 1).coerceAtMost(songs.lastIndex)])
+                            }
                         },
                         onTranspose = { transpose = (transpose + it).coerceIn(-11, 11); if (isLeader) selectedSong?.let { s -> client?.selectSong(s.id, transpose) } },
                         onVolume = { volume = it; updateTempo() },
                         error = error
                     )
                     AppTab.SONGS -> SongsPage(
-                        songs, search, { search = it }, selectedSong, transpose, isLeader,
+                        songs, search, { search = it }, selectedSong, transpose, true,
                         onSelect = { chooseSong(it) },
                         onEdit = { openEditor(it) },
                         onNew = { openEditor(null) },
@@ -332,7 +357,7 @@ private fun SyncBeatScreen(audio: AudioEngine) {
                     )
                     AppTab.PLAYLISTS -> PlaylistsPage(
                         playlists, playlistName, { playlistName = it }, selectedPlaylist, playlistSongs, selectedSong,
-                        isLeader,
+                        true, (!inRoom || isLeader),
                         onCreate = {
                             if (playlistName.isNotBlank()) {
                                 store.createPlaylist(playlistName.trim()); playlistName = ""; refreshLibrary(); publishLibrary()
@@ -343,7 +368,24 @@ private fun SyncBeatScreen(audio: AudioEngine) {
                             selectedPlaylist?.let { p -> selectedSong?.let { store.addSongToPlaylist(p.id, it.id) } }
                             refreshLibrary(); publishLibrary()
                         },
-                        onOpenSong = { chooseSong(it) }
+                        onOpenSong = { chooseSong(it) },
+                        onStartPlaylist = { queue ->
+                            if (queue.isNotEmpty()) {
+                                if (inRoom && !isLeader) error = "В команде запускать плейлист может только ведущее устройство"
+                                else {
+                                    activePlaylistQueue = queue
+                                    activePlaylistIndex = 0
+                                    val first = queue.first()
+                                    chooseSong(first, keepPlaylistQueue = true)
+                                    if (inRoom) client?.start(first.bpm, first.meter, sound, (volume * 100).toInt())
+                                    else {
+                                        audio.update(first.bpm, first.meter.substringBefore('/').toIntOrNull() ?: 4, (volume * 100).toInt(), sound)
+                                        playing = audio.startAt(System.nanoTime() + 1_000_000_000L)
+                                        if (!playing) error = "Не удалось запустить аудио на этом устройстве"
+                                    }
+                                }
+                            }
+                        }
                     )
                     AppTab.ROOM -> RoomPage(
                         serverRunning, serverIp, serverStatus, url, { url = it }, nickname, { nickname = it },
@@ -615,15 +657,16 @@ private fun SongsPage(
                 Text("›", color = Accent, fontSize = 25.sp)
             }
         }
-        if (!isLeader) Text("Библиотека синхронизируется с лидером. Редактирование доступно только лидеру.", color = Muted, fontSize = 11.sp)
+        Text("Добавлять и редактировать песни можно с любого устройства. В подключённой команде плейлист запускает ведущий.", color = Muted, fontSize = 11.sp)
     }
 }
 
 @Composable
 private fun PlaylistsPage(
     playlists: List<SongPlaylist>, playlistName: String, onName: (String) -> Unit,
-    selected: SongPlaylist?, playlistSongs: List<Song>, selectedSong: Song?, isLeader: Boolean,
-    onCreate: () -> Unit, onOpen: (SongPlaylist) -> Unit, onAddSelected: () -> Unit, onOpenSong: (Song) -> Unit
+    selected: SongPlaylist?, playlistSongs: List<Song>, selectedSong: Song?, isLeader: Boolean, canStartPlaylist: Boolean,
+    onCreate: () -> Unit, onOpen: (SongPlaylist) -> Unit, onAddSelected: () -> Unit, onOpenSong: (Song) -> Unit,
+    onStartPlaylist: (List<Song>) -> Unit
 ) {
     PageColumn {
         SectionTitle("Плейлисты", "Подготовь порядок песен для служения")
@@ -649,6 +692,8 @@ private fun PlaylistsPage(
             PanelCard {
                 SectionTitle(selected.name, "${playlistSongs.size} песен")
                 if (isLeader) OutlinePill("+ Добавить выбранную песню", onAddSelected, Modifier.fillMaxWidth())
+                TealButton("▶  Запустить плейлист", { onStartPlaylist(playlistSongs) }, Modifier.fillMaxWidth(), playlistSongs.isNotEmpty() && canStartPlaylist)
+                if (!canStartPlaylist) Text("В подключённой команде запуск плейлиста доступен только ведущему.", color = Muted, fontSize = 11.sp)
                 playlistSongs.forEachIndexed { index, song ->
                     Row(Modifier.fillMaxWidth().clickable { onOpenSong(song) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("${index + 1}", color = Accent, fontWeight = FontWeight.Bold)

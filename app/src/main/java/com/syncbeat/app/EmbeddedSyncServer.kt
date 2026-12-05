@@ -131,6 +131,7 @@ class EmbeddedSyncServer(port: Int = 8080) : NanoWSD(port) {
                 }
                 c.room = code
                 c.nickname = m.optString("nickname", "Музыкант").take(32)
+                if (action == "reconnect" && m.optBoolean("wasLeader")) r!!.leaderId = c.id
                 r!!.members[c.id] = c
                 send(ws, JSONObject().put("type", "room").put("room", code)
                     .put("leaderId", r.leaderId).put("members", peers(r)).put("state", r.state))
@@ -156,19 +157,20 @@ class EmbeddedSyncServer(port: Int = 8080) : NanoWSD(port) {
                     broadcast(code, membersMessage(code, r))
                     return@synchronized
                 }
-                if (c.id != r.leaderId) { sendError(ws, "Команды управления доступны только лидеру"); return@synchronized }
+                val action = m.optString("type")
                 val d = m.optJSONObject("data") ?: JSONObject()
-                when (m.optString("type")) {
+                if (action == "library") {
+                    r.library = mergeLibraries(r.library, d)
+                    broadcast(code, JSONObject().put("type", "library").put("data", r.library))
+                    return@synchronized
+                }
+                if (c.id != r.leaderId) { sendError(ws, "Управление метрономом и плейлистом доступно только ведущему"); return@synchronized }
+                when (action) {
                     "selectSong" -> {
                         r.selectedSongId = d.optLong("songId")
                         r.transpose = d.optInt("transpose").coerceIn(-11, 11)
                         broadcast(code, JSONObject().put("type", "selectedSong")
                             .put("songId", r.selectedSongId).put("transpose", r.transpose))
-                        return@synchronized
-                    }
-                    "library" -> {
-                        r.library = d
-                        broadcast(code, JSONObject().put("type", "library").put("data", r.library))
                         return@synchronized
                     }
                     "settings" -> r.state = JSONObject(r.state.toString())
@@ -188,6 +190,48 @@ class EmbeddedSyncServer(port: Int = 8080) : NanoWSD(port) {
                 broadcast(code, JSONObject().put("type", "state").put("state", r.state))
             }
         }
+    }
+
+
+    private fun mergeLibraries(current: JSONObject, incoming: JSONObject): JSONObject {
+        val songs = LinkedHashMap<String, JSONObject>()
+        fun collectSongs(array: org.json.JSONArray?) {
+            if (array == null) return
+            for (i in 0 until array.length()) {
+                val item = array.optJSONObject(i) ?: continue
+                val id = item.optString("id")
+                if (id.isNotBlank() && id != "0") songs[id] = JSONObject(item.toString())
+            }
+        }
+        collectSongs(current.optJSONArray("songs"))
+        collectSongs(incoming.optJSONArray("songs"))
+
+        val playlists = LinkedHashMap<String, JSONObject>()
+        fun collectPlaylists(array: org.json.JSONArray?) {
+            if (array == null) return
+            for (i in 0 until array.length()) {
+                val item = array.optJSONObject(i) ?: continue
+                val id = item.optString("id")
+                if (id.isBlank() || id == "0") continue
+                val previous = playlists[id]
+                val merged = if (previous == null) JSONObject(item.toString()) else JSONObject(previous.toString())
+                val ids = LinkedHashSet<String>()
+                val oldIds = merged.optJSONArray("songIds")
+                if (oldIds != null) for (j in 0 until oldIds.length()) ids.add(oldIds.optString(j))
+                val newIds = item.optJSONArray("songIds")
+                if (newIds != null) for (j in 0 until newIds.length()) ids.add(newIds.optString(j))
+                val result = org.json.JSONArray()
+                ids.forEach { result.put(it.toLongOrNull() ?: it) }
+                merged.put("songIds", result)
+                if (item.has("name")) merged.put("name", item.optString("name"))
+                playlists[id] = merged
+            }
+        }
+        collectPlaylists(current.optJSONArray("playlists"))
+        collectPlaylists(incoming.optJSONArray("playlists"))
+        val songArray = org.json.JSONArray(); songs.values.forEach { songArray.put(it) }
+        val playlistArray = org.json.JSONArray(); playlists.values.forEach { playlistArray.put(it) }
+        return JSONObject().put("songs", songArray).put("playlists", playlistArray)
     }
 
     private fun newRoom(leaderId: String) = Room(

@@ -92,14 +92,14 @@ Keep the host app open and the phone awake during rehearsal. The app keeps the s
 3. Create named playlists in **Плейлисты**, select a playlist, then select a song and add it.
 4. Connected devices receive the song library and playlists automatically. They can open songs and see the leader's current selection and transposition.
 5. Use `−` / `+` in the selected song view to transpose by semitones. The leader's transposition is broadcast to the room.
-6. The leader's database is persistent on the phone. Followers keep a local synchronized, read-only copy for display.
+6. Every device keeps a persistent local SQLite library. Any participant can add/edit songs, create playlists, and add songs to playlists; the room server merges and broadcasts library changes. Only the leader controls shared playback.
 
 
 ## Import songs from HolyChords
-- Only the leader can import a song from a URL.
+- Any participant can import a song from a public URL, including while connected to a room.
 - Paste a public song page URL such as `https://holychords.pro/6119` into the **Импорт с HolyChords** field in the song library.
 - The importer downloads the public HTTPS page, extracts the page title/artist where available, song text and chord lines, and reads BPM/key/meter when exposed on the page. If the page does not expose a key, the first chord is used as a best-effort initial key.
-- The imported song is saved in the leader's SQLite library and the library is broadcast to connected team members.
+- The imported song is saved in that device's SQLite library and merged into the shared room library for connected team members.
 - Review the imported song before rehearsal: source page layouts can change, and some pages may omit chords or require access. If automatic extraction fails, create/edit the song manually and paste the visible chart.
 - Import is limited to public pages on `holychords.pro`; it does not sign in, bypass access controls, or fetch protected content. Only import and share material you are allowed to use.
 
@@ -115,3 +115,6 @@ Keep the host app open and the phone awake during rehearsal. The app keeps the s
 
 ## Android foreground server
 The leader's embedded WebSocket server is hosted by `SyncServerService`, an Android foreground service. It displays a persistent notification and is not tied to the lifetime of the Activity; stop it from the Room tab. Android may still stop services under extreme battery-management conditions, so exclude SyncBeat from aggressive battery optimization on the leader phone.
+
+## Version 1.4.0 fixes
+See `FIXES-1.4.md` for the audio-start crash fix, collaborative library merge, offline song editing, and leader-only playlist start behavior.
